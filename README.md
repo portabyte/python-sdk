@@ -78,6 +78,48 @@ with Portabyte(os.environ["PORTABYTE_API_KEY"]) as portabyte:
 
 Public files have stable delivery URLs. Private files receive short-lived signed URLs; request a fresh one when needed. Set `path` during upload to replace the current file at an application-owned path.
 
+## Images
+
+Register an approved origin before transforming its files. Public HTTPS origins use a hostname; private origins use S3-compatible configuration and read-only credentials. Arbitrary external URLs are not accepted as sources.
+
+```python
+with Portabyte(os.environ["PORTABYTE_API_KEY"]) as portabyte:
+    origin = portabyte.images.create_origin(
+        "https",
+        {"https": {"host": "images.example.com"}},
+        "public",
+        path_prefix="catalog",
+    )
+    image = portabyte.images.image_url(
+        {
+            "kind": "origin",
+            "originId": origin["id"],
+            "path": "catalog/chair.jpg",
+        },
+        {"width": 800, "format": "webp", "quality": 82},
+    )
+    print(image["url"], image["expiresAt"])
+```
+
+`image_url()` asks Portabyte to authorize the source and returns a five-minute delivery URL. It also accepts Portabyte asset sources. For asynchronous processing, call `create_job()` and poll `get_job()`; retry failed jobs with a new idempotency key. Presets are immutable versions, and `usage(from_date, to_date)` returns daily usage dimensions.
+
+In the next example, `asset_id` is an ID returned by `files.upload()`.
+
+```python
+with Portabyte(os.environ["PORTABYTE_API_KEY"]) as portabyte:
+    preset = portabyte.images.create_preset(
+        "thumbnail",
+        {"width": 320, "height": 320, "fit": "cover", "format": "webp"},
+    )
+    job = portabyte.images.create_job(
+        {"kind": "asset", "assetId": asset_id},
+        {"preset": f"{preset['name']}@{preset['version']}"},
+        idempotency_key=f"thumbnail-{asset_id}",
+    )
+```
+
+The async client exposes the same methods through `await async_portabyte.images...`. Origin credentials are write-only and are never included in origin responses; keep credentials and API keys on your server.
+
 Large files use multipart upload automatically. To recover from an interrupted upload, persist the session returned by `files.create()` and the state passed to the callback:
 
 ```python
@@ -96,6 +138,8 @@ with Portabyte(os.environ["PORTABYTE_API_KEY"]) as portabyte:
 ```
 
 If you need a direct browser upload, call `files.prepare_browser_upload(...)` on your server, send that result to the browser, then call `files.confirm(asset_id)` from your server after the upload succeeds. Never send the API key to the browser. See [Browser uploads](https://portabyte.dev/docs/upload-delivery/browser-uploads).
+
+Very large files can take a few minutes to process after the bytes arrive. `confirm()`, `upload()`, and `resume()` wait up to 30 minutes for this; pass `confirm_timeout` in seconds to change it. If the wait runs out, they raise `UploadProcessingError`; the file is safe, so call `files.confirm(error.asset_id)` again later.
 
 To abandon a multipart upload, call `files.cancel(session, state=saved_state)`. The SDK attempts to abort the transfer and removes the pending asset even if its signed URL has expired.
 

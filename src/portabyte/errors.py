@@ -21,3 +21,19 @@ class PortabyteError(Exception):
         self.status = status
         self.code = code
         self.request_id = request_id
+
+
+class UploadProcessingError(PortabyteError):
+    """An upload is still being published after the confirmation deadline.
+
+    The file is safe: call ``files.confirm(error.asset_id)`` again later.
+    """
+
+    def __init__(self, asset_id: str) -> None:
+        super().__init__(
+            f"Upload {asset_id} is still processing. "
+            "Call files.confirm() again to keep waiting.",
+            202,
+            "upload_processing",
+        )
+        self.asset_id = asset_id

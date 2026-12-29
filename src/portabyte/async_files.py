@@ -3,13 +3,23 @@
 import asyncio
 import inspect
 import mimetypes
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Union, cast
 from urllib.parse import quote
 
 from .async_client import _AsyncHttp
-from .errors import PortabyteError
-from .files import PathLike, _asset_path, _required
+from .errors import PortabyteError, UploadProcessingError
+from .files import (
+    _CONFIRM_DELAY,
+    _CONFIRM_TIMEOUT,
+    PathLike,
+    _asset_path,
+    _check_confirm_timeout,
+    _confirm_delay,
+    _is_transient,
+    _required,
+)
 from .models import (
     Asset,
     AssetDeliveryURL,
@@ -88,7 +98,9 @@ class AsyncFiles:
         content_type: Optional[str] = None,
         path: Optional[str] = None,
         visibility: Optional[str] = None,
+        confirm_timeout: float = _CONFIRM_TIMEOUT,
     ) -> Asset:
+        _check_confirm_timeout(confirm_timeout)
         file = Path(file_path)
         if not await asyncio.to_thread(file.is_file):
             raise ValueError("Upload file must be a readable local file.")
@@ -101,7 +113,7 @@ class AsyncFiles:
         session = await self.create(
             name or file.name, media_type, size, path=path, visibility=visibility
         )
-        return await self.resume(session, file)
+        return await self.resume(session, file, confirm_timeout=confirm_timeout)
 
     async def prepare_browser_upload(
         self,
@@ -132,10 +144,33 @@ class AsyncFiles:
                 browser[key] = session[key]
         return cast(BrowserUploadSession, browser)
 
-    async def confirm(self, asset_id: str) -> Asset:
-        return cast(
-            Asset, await self._http.api("POST", _asset_path(asset_id) + "/uploaded")
-        )
+    async def confirm(
+        self, asset_id: str, *, confirm_timeout: float = _CONFIRM_TIMEOUT
+    ) -> Asset:
+        """Confirm bytes uploaded to a signed URL from your server.
+
+        Waits up to ``confirm_timeout`` seconds while a very large upload is
+        processed, then raises ``UploadProcessingError``.
+        """
+        _check_confirm_timeout(confirm_timeout)
+        path = _asset_path(asset_id) + "/uploaded"
+        deadline = time.monotonic() + confirm_timeout
+        processing = False
+        while True:
+            delay = _CONFIRM_DELAY
+            try:
+                asset, response = await self._http.api_response("POST", path)
+                if response.status_code != 202:
+                    return cast(Asset, asset)
+                processing = True
+                delay = _confirm_delay(response.headers.get("retry-after"))
+            except PortabyteError as error:
+                if not processing or not _is_transient(error):
+                    raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UploadProcessingError(asset_id)
+            await asyncio.sleep(min(delay, remaining))
 
     async def get(self, asset_id: str) -> Asset:
         return cast(Asset, await self._http.api("GET", _asset_path(asset_id)))
@@ -168,7 +203,9 @@ class AsyncFiles:
         *,
         state: Optional[Mapping[str, Any]] = None,
         on_state_change: Optional[AsyncStateCallback] = None,
+        confirm_timeout: float = _CONFIRM_TIMEOUT,
     ) -> Asset:
+        _check_confirm_timeout(confirm_timeout)
         file = Path(file_path)
         if not await asyncio.to_thread(file.is_file) or (
             await asyncio.to_thread(file.stat)
@@ -187,7 +224,9 @@ class AsyncFiles:
             raise PortabyteError(
                 "Upload session has an invalid mode.", code="invalid_upload"
             )
-        return await self.confirm(_required(session, "id"))
+        return await self.confirm(
+            _required(session, "id"), confirm_timeout=confirm_timeout
+        )
 
     async def cancel(
         self, session: Mapping[str, Any], *, state: Optional[Mapping[str, Any]] = None

@@ -3,7 +3,7 @@ from importlib.metadata import version
 import httpx
 import pytest
 
-from portabyte import Portabyte, PortabyteError
+from portabyte import Portabyte, PortabyteError, UploadProcessingError
 from portabyte import __version__
 
 
@@ -239,3 +239,99 @@ def test_create_does_not_retry_transient_failure():
             sdk.files.create("sample.txt", "text/plain", 5)
     assert caught.value.status == 503
     assert calls == ["POST"]
+
+
+class FakeClock:
+    def __init__(self, monkeypatch):
+        self.now = 0.0
+        self.sleeps = []
+        monkeypatch.setattr("portabyte.files.time", self)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def scripted(replies):
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/assets":
+            return httpx.Response(201, json=session())
+        if request.url.host == "gateway.test":
+            return httpx.Response(201)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    return handler, calls
+
+
+def processing(retry_after=None):
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx.Response(202, json={"id": "asset-1"}, headers=headers)
+
+
+def test_confirm_waits_until_processing_finishes(monkeypatch):
+    clock = FakeClock(monkeypatch)
+    handler, calls = scripted(
+        [
+            processing("7"),
+            processing("soon"),
+            processing("9999"),
+            httpx.Response(503, json={"code": "storage_unavailable"}),
+            httpx.ConnectError("offline"),
+            httpx.Response(200, json={"id": "asset-1", "status": "ready"}),
+        ]
+    )
+    with client(handler) as sdk:
+        assert sdk.files.confirm("asset-1")["status"] == "ready"
+    assert clock.sleeps == [7.0, 15.0, 60.0, 15.0, 15.0]
+    assert calls == [("POST", "/v1/assets/asset-1/uploaded")] * 6
+
+
+def test_upload_deadline_raises_typed_error_and_keeps_asset(monkeypatch, tmp_path):
+    clock = FakeClock(monkeypatch)
+    file = tmp_path / "sample.txt"
+    file.write_bytes(b"hello")
+    handler, calls = scripted([processing(), processing(), processing()])
+    with client(handler) as sdk:
+        with pytest.raises(UploadProcessingError) as caught:
+            sdk.files.upload(file, confirm_timeout=20)
+    assert isinstance(caught.value, PortabyteError)
+    assert (caught.value.asset_id, caught.value.status, caught.value.code) == (
+        "asset-1",
+        202,
+        "upload_processing",
+    )
+    assert clock.sleeps == [15.0, 5.0]
+    assert "DELETE" not in [method for method, _ in calls]
+
+
+def test_confirm_stops_at_a_real_error(monkeypatch):
+    clock = FakeClock(monkeypatch)
+    handler, _ = scripted(
+        [processing(), httpx.Response(404, json={"code": "not_found"})]
+    )
+    with client(handler) as sdk:
+        with pytest.raises(PortabyteError) as caught:
+            sdk.files.confirm("asset-1")
+    assert caught.value.code == "not_found"
+    assert clock.sleeps == [15.0]
+
+
+def test_confirm_does_not_retry_a_failure_before_processing(monkeypatch):
+    clock = FakeClock(monkeypatch)
+    handler, calls = scripted([httpx.Response(503, json={"code": "unavailable"})])
+    with client(handler) as sdk:
+        with pytest.raises(PortabyteError):
+            sdk.files.confirm("asset-1")
+        with pytest.raises(ValueError):
+            sdk.files.confirm("asset-1", confirm_timeout=-1)
+    assert len(calls) == 1
+    assert clock.sleeps == []

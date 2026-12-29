@@ -1,7 +1,7 @@
 """Async HTTP client and public entry point."""
 
 import asyncio
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
@@ -24,15 +24,31 @@ class _AsyncHttp:
         *,
         body: Any = None,
         params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        headers = {
+        decoded, _ = await self.api_response(
+            method, path, body=body, params=params, headers=headers
+        )
+        return decoded
+
+    async def api_response(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Any = None,
+        params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Dict[str, Any], httpx.Response]:
+        request_headers = {
             "Authorization": "Bearer " + self.api_key,
             "X-Portabyte-SDK": "python/" + _SDK_VERSION,
+            **(headers or {}),
         }
-        return await self._request(
+        return await self._exchange(
             method,
             _API_URL + path,
-            headers=headers,
+            headers=request_headers,
             json=body,
             params=params,
             retryable=method == "GET",
@@ -60,7 +76,11 @@ class _AsyncHttp:
             retryable=True,
         )
 
-    async def _request(
+    async def _request(self, method: str, url: str, **options: Any) -> Dict[str, Any]:
+        decoded, _ = await self._exchange(method, url, **options)
+        return decoded
+
+    async def _exchange(
         self,
         method: str,
         url: str,
@@ -70,7 +90,7 @@ class _AsyncHttp:
         params: Optional[Dict[str, Any]] = None,
         content: Optional[bytes] = None,
         retryable: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> Tuple[Dict[str, Any], httpx.Response]:
         for attempt in range(self.max_retries + 1):
             try:
                 response = await self.client.request(
@@ -109,7 +129,7 @@ class _AsyncHttp:
                 raise error
 
             if not response.content:
-                return {}
+                return {}, response
             try:
                 decoded = response.json()
             except ValueError as exc:
@@ -124,7 +144,7 @@ class _AsyncHttp:
                     response.status_code,
                     "invalid_response",
                 )
-            return decoded
+            return decoded, response
         raise AssertionError("unreachable")
 
 
@@ -159,8 +179,10 @@ class AsyncPortabyte:
         )
         self._http = _AsyncHttp(api_key, self._client, max_retries)
         from .async_files import AsyncFiles
+        from .async_images import AsyncImages
 
         self.files = AsyncFiles(self._http)
+        self.images = AsyncImages(self._http)
 
     async def aclose(self) -> None:
         """Release HTTP connections."""

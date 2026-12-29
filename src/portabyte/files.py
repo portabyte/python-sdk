@@ -1,12 +1,14 @@
 """File upload, delivery, and management operations."""
 
 import mimetypes
+import re
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Union, cast
 from urllib.parse import quote
 
 from .client import _Http
-from .errors import PortabyteError
+from .errors import PortabyteError, UploadProcessingError
 from .models import (
     Asset,
     AssetDeliveryURL,
@@ -17,6 +19,25 @@ from .models import (
 
 PathLike = Union[str, Path]
 StateCallback = Callable[[Dict[str, Any]], None]
+
+_CONFIRM_TIMEOUT = 30 * 60.0
+_CONFIRM_DELAY = 15.0
+_MAX_CONFIRM_DELAY = 60.0
+
+
+def _confirm_delay(retry_after: Optional[str]) -> float:
+    valid = retry_after is not None and re.fullmatch(r"[0-9]{1,9}", retry_after)
+    seconds = int(retry_after) if retry_after and valid else 0
+    return min(float(seconds), _MAX_CONFIRM_DELAY) if seconds > 0 else _CONFIRM_DELAY
+
+
+def _is_transient(error: PortabyteError) -> bool:
+    return error.code == "network_error" or error.status == 429 or error.status >= 500
+
+
+def _check_confirm_timeout(timeout: float) -> None:
+    if not 0 <= timeout < float("inf"):
+        raise ValueError("confirm_timeout must be nonnegative and finite.")
 
 
 def _required(data: Mapping[str, Any], key: str) -> str:
@@ -82,8 +103,10 @@ class Files:
         content_type: Optional[str] = None,
         path: Optional[str] = None,
         visibility: Optional[str] = None,
+        confirm_timeout: float = _CONFIRM_TIMEOUT,
     ) -> Asset:
         """Upload a local file, then confirm it. Large files use multipart."""
+        _check_confirm_timeout(confirm_timeout)
         file = Path(file_path)
         if not file.is_file():
             raise ValueError("Upload file must be a readable local file.")
@@ -99,7 +122,7 @@ class Files:
             path=path,
             visibility=visibility,
         )
-        return self.resume(session, file)
+        return self.resume(session, file, confirm_timeout=confirm_timeout)
 
     def prepare_browser_upload(
         self,
@@ -131,9 +154,33 @@ class Files:
                 browser[key] = session[key]
         return cast(BrowserUploadSession, browser)
 
-    def confirm(self, asset_id: str) -> Asset:
-        """Confirm bytes uploaded to a signed URL from your server."""
-        return cast(Asset, self._http.api("POST", _asset_path(asset_id) + "/uploaded"))
+    def confirm(
+        self, asset_id: str, *, confirm_timeout: float = _CONFIRM_TIMEOUT
+    ) -> Asset:
+        """Confirm bytes uploaded to a signed URL from your server.
+
+        Waits up to ``confirm_timeout`` seconds while a very large upload is
+        processed, then raises ``UploadProcessingError``.
+        """
+        _check_confirm_timeout(confirm_timeout)
+        path = _asset_path(asset_id) + "/uploaded"
+        deadline = time.monotonic() + confirm_timeout
+        processing = False
+        while True:
+            delay = _CONFIRM_DELAY
+            try:
+                asset, response = self._http.api_response("POST", path)
+                if response.status_code != 202:
+                    return cast(Asset, asset)
+                processing = True
+                delay = _confirm_delay(response.headers.get("retry-after"))
+            except PortabyteError as error:
+                if not processing or not _is_transient(error):
+                    raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UploadProcessingError(asset_id)
+            time.sleep(min(delay, remaining))
 
     def get(self, asset_id: str) -> Asset:
         return cast(Asset, self._http.api("GET", _asset_path(asset_id)))
@@ -164,8 +211,10 @@ class Files:
         *,
         state: Optional[Mapping[str, Any]] = None,
         on_state_change: Optional[StateCallback] = None,
+        confirm_timeout: float = _CONFIRM_TIMEOUT,
     ) -> Asset:
         """Finish an existing upload session and persist multipart state as it changes."""
+        _check_confirm_timeout(confirm_timeout)
         file = Path(file_path)
         if not file.is_file() or file.stat().st_size != session.get("sizeBytes"):
             raise ValueError(
@@ -182,7 +231,7 @@ class Files:
             raise PortabyteError(
                 "Upload session has an invalid mode.", code="invalid_upload"
             )
-        return self.confirm(_required(session, "id"))
+        return self.confirm(_required(session, "id"), confirm_timeout=confirm_timeout)
 
     def cancel(
         self, session: Mapping[str, Any], *, state: Optional[Mapping[str, Any]] = None

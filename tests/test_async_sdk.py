@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from portabyte import AsyncPortabyte, PortabyteError
+from portabyte import AsyncPortabyte, PortabyteError, UploadProcessingError
 
 
 def session(mode="single", size=5):
@@ -156,3 +156,68 @@ def test_async_cancel_removes_asset_after_expired_abort():
 
     asyncio.run(run())
     assert calls[-1] == "/v1/assets/asset-1"
+
+
+def run_confirm(monkeypatch, replies, now, sleep, **options):
+    class Clock:
+        @staticmethod
+        def monotonic():
+            return now[0]
+
+    monkeypatch.setattr("portabyte.async_files.time", Clock)
+    calls = []
+
+    async def handler(request):
+        calls.append(request.method)
+        return replies.pop(0)
+
+    async def run():
+        async with AsyncPortabyte(
+            "pbt_sk_live_test", _transport=httpx.MockTransport(handler)
+        ) as sdk:
+            monkeypatch.setattr("portabyte.async_files.asyncio.sleep", sleep)
+            return await sdk.files.confirm("asset-1", **options)
+
+    return run, calls
+
+
+def processing(retry_after="7"):
+    return httpx.Response(
+        202, json={"id": "asset-1"}, headers={"Retry-After": retry_after}
+    )
+
+
+def test_async_confirm_waits_then_returns_or_times_out(monkeypatch):
+    now = [0.0]
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    ready = httpx.Response(200, json={"id": "asset-1", "status": "ready"})
+    busy = httpx.Response(503, json={"code": "storage_unavailable"})
+    run, calls = run_confirm(monkeypatch, [processing(), busy, ready], now, sleep)
+    assert asyncio.run(run())["status"] == "ready"
+    assert sleeps == [7.0, 15.0]
+    assert calls == ["POST"] * 3
+
+    sleeps.clear()
+    replies = [processing(), processing(), processing()]
+    run, calls = run_confirm(monkeypatch, replies, now, sleep, confirm_timeout=10)
+    with pytest.raises(UploadProcessingError) as caught:
+        asyncio.run(run())
+    assert caught.value.asset_id == "asset-1"
+    assert sleeps == [7.0, 3.0]
+    assert calls == ["POST"] * 3
+
+
+def test_async_confirm_can_be_cancelled_while_waiting(monkeypatch):
+    async def sleep(seconds):
+        asyncio.current_task().cancel()
+        await asyncio.Event().wait()
+
+    run, calls = run_confirm(monkeypatch, [processing()], [0.0], sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run())
+    assert calls == ["POST"]
